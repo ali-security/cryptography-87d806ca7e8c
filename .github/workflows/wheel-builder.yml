@@ -68,6 +68,82 @@ jobs:
           path: /tmp/openssl-src.tar.gz
           if-no-files-found: error
 
+  openssl-tests:
+    # seal: run OpenSSL's own X.509 name-check test recipes against the exact OpenSSL 3.1.4
+    # source the wheels bundle (openssl-src, with the seal-openssl/ backports applied). The
+    # wheel legs never run OpenSSL's tests, and cryptography 41.0.5's bindings do not expose
+    # X509_check_host/X509_check_email/X509_check_ip, so this is where the CVE-2024-6119 fix
+    # is exercised: test_eai_data carries the upstream regression certs (otherName SANs the
+    # vulnerable do_x509_check read as a DNS name / email address / IP address). The 32-bit
+    # ASan leg is the one that catches the vulnerable over-read (on ILP32 an OTHERNAME is
+    # smaller than the ASN1_STRING it was mistaken for); the x86_64 leg uses the shipped Linux
+    # wheels' Configure flags.
+    needs: [sdist]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        TARGET:
+          - {NAME: "linux-x86_64", CONFIGURE: "linux-x86_64", FLAGS: "OPENSSL_BUILD_FLAGS"}
+          - {NAME: "linux-x86 -m32 asan", CONFIGURE: "linux-x86 enable-asan", FLAGS: "OPENSSL_BUILD_FLAGS_WINDOWS", MULTILIB: "1"}
+    name: "OpenSSL 3.1.4 X.509 name-check tests (${{ matrix.TARGET.NAME }})"
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: openssl-src
+      - name: Install the 32-bit toolchain and ASan runtime
+        if: matrix.TARGET.MULTILIB
+        run: |
+          set -ex
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib
+          # ASan cannot map its shadow memory with the runner's high mmap ASLR entropy.
+          sudo sysctl -w vm.mmap_rnd_bits=28 vm.mmap_rnd_compat_bits=8
+      - name: Build OpenSSL with apps and tests
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSL --retry 5 --retry-delay 5 -o "$RUNNER_TEMP/openssl-version.sh" https://raw.githubusercontent.com/pyca/infra/ee376883d84680fde6ac4e34c8912be206ce59e8/cryptography-linux/openssl-version.sh
+          . "$RUNNER_TEMP/openssl-version.sh"
+          mkdir -p "$RUNNER_TEMP/ossl"
+          tar zxf openssl-src.tar.gz -C "$RUNNER_TEMP/ossl"
+          cd "$RUNNER_TEMP/ossl"
+          test "$(. ./VERSION.dat && echo "${MAJOR}.${MINOR}.${PATCH}")" = "3.1.4"
+          ./Configure ${{ matrix.TARGET.CONFIGURE }} ${!FLAGS}
+          make -j"$(nproc)"
+        env:
+          FLAGS: ${{ matrix.TARGET.FLAGS }}
+      - name: Run the CVE-2024-6119 regression recipe (test_eai_data)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/ossl"
+          make test TESTS=test_eai_data V=1 2>&1 | tee "$RUNNER_TEMP/eai.log"
+          # The patched recipe has 16 tests (12 before the fix); all of them ran and passed.
+          grep -Eq 'Files=1, Tests=16,' "$RUNNER_TEMP/eai.log"
+          grep -Eq '^Result: PASS' "$RUNNER_TEMP/eai.log"
+      - name: Check the CVE-2024-6119 IP-address vector (otherName SANs vs -verify_ip)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/ossl"
+          # test_eai_data covers the DNS-name and email checks; the vulnerable do_x509_check read
+          # an otherName SAN as an iPAddress just the same. kdc-cert.pem has no IP SAN, so its
+          # otherNames must be skipped and the check must end in a clean mismatch (exit 2).
+          d=test/recipes/25-test_eai_data
+          if ./util/wrap.pl apps/openssl verify -no_check_time -verify_ip 192.0.2.1 -CAfile "$d/kdc-root-cert.pem" "$d/kdc-cert.pem" > "$RUNNER_TEMP/ip.log" 2>&1; then rc=0; else rc=$?; fi
+          cat "$RUNNER_TEMP/ip.log"
+          test "$rc" -eq 2
+          grep -q 'IP address mismatch' "$RUNNER_TEMP/ip.log"
+          if grep -q 'AddressSanitizer' "$RUNNER_TEMP/ip.log"; then exit 1; fi
+      - name: Run the other X.509 name-check recipes (test_v3name, test_verify)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/ossl"
+          make test TESTS="test_v3name test_verify"
+
   manylinux:
     needs: [sdist]
     runs-on: ${{ matrix.MANYLINUX.RUNNER }}
