@@ -6,28 +6,22 @@ on:
     inputs:
       version:
         description: The version to build
-  # Do not add any non-tag push events without updating pypi-publish.yml. If
-  # you do, it'll upload wheels to PyPI.
-  push:
-    tags:
-      - '*.*'
-      - '*.*.*'
-  pull_request:
-    paths:
-      - .github/workflows/wheel-builder.yml
-      - setup.py
-      - pyproject.toml
-      - vectors/pyproject.toml
+  # seal: push (tag) / pull_request triggers removed; the fork runs this via workflow_dispatch only
 
 env:
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+  # seal: registry time machine (41.0.5 release date) so every pip install resolves the PyPI
+  # state of 2023-10-24 (wheel 0.41.2 -> the published `Generator: bdist_wheel (0.41.2)`,
+  # setuptools 68.2.2, setuptools-rust 1.8.1, build 1.0.3) instead of 2026 releases.
+  PIP_INDEX_URL: https://:2023-10-24T16:14:47Z@time-machines-pypi.sealsecurity.io/
 
 jobs:
   sdist:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # seal: ubuntu-latest moved to a newer image; pin the LTS
+    timeout-minutes: 20
     name: sdists
     steps:
-      - uses: actions/checkout@v3.5.2
+      - uses: actions/checkout@v4  # seal: v3.5.2 runs on the retired node16
         with:
           # The tag to build or the tag received by the tag event
           ref: ${{ github.event.inputs.version || github.ref }}
@@ -40,19 +34,51 @@ jobs:
         run: .venv/bin/python -m build --sdist
       - name: Make sdist and wheel (vectors)
         run: cd vectors/ && ../.venv/bin/python -m build
-      - uses: actions/upload-artifact@v3.1.2
+      - name: Prepare the OpenSSL 3.1.4 source the wheels bundle (seal)
+        # seal: the pyca images / pyca/infra artifacts that carried OpenSSL 3.1.4 prebuilt are
+        # gone or now ship OpenSSL 4.x (rejected by openssl-sys 0.9.88), so every leg builds it
+        # from source. This is the openssl-3.1.4 release tarball pinned by pyca/infra@ee376883's
+        # openssl-version.sh (sha256 checked), with the OpenSSL backports vendored in
+        # seal-openssl/ applied (none on the unpatched base). Built once here, handed to every
+        # Linux wheel leg as the openssl-src artifact.
+        run: |
+          set -ex
+          curl -fsSL --retry 5 --retry-delay 5 -o /tmp/openssl-version.sh https://raw.githubusercontent.com/pyca/infra/ee376883d84680fde6ac4e34c8912be206ce59e8/cryptography-linux/openssl-version.sh
+          . /tmp/openssl-version.sh
+          curl -fsSL --retry 5 --retry-delay 5 -o /tmp/openssl.tar.gz "https://github.com/openssl/openssl/releases/download/${OPENSSL_VERSION}/${OPENSSL_VERSION}.tar.gz"
+          echo "${OPENSSL_SHA256}  /tmp/openssl.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/ossl-src
+          tar zxf /tmp/openssl.tar.gz -C /tmp/ossl-src --strip-components=1
+          (cd /tmp/ossl-src && bash "${GITHUB_WORKSPACE}/.github/bin/seal_apply_openssl_patches.sh" "${GITHUB_WORKSPACE}/seal-openssl")
+          test "$(. /tmp/ossl-src/VERSION.dat && echo "${MAJOR}.${MINOR}.${PATCH}")" = "3.1.4"
+          tar czf /tmp/openssl-src.tar.gz -C /tmp/ossl-src .
+      - uses: actions/upload-artifact@v4  # seal: v3 is auto-failed by GitHub (deprecated)
         with:
           name: "cryptography-sdist"
           path: dist/cryptography*
-      - uses: actions/upload-artifact@v3.1.2
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
         with:
           name: "vectors-sdist-wheel"
           path: vectors/dist/cryptography*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "openssl-src"
+          path: /tmp/openssl-src.tar.gz
+          if-no-files-found: error
 
   manylinux:
     needs: [sdist]
     runs-on: ${{ matrix.MANYLINUX.RUNNER }}
-    container: ghcr.io/pyca/${{ matrix.MANYLINUX.CONTAINER }}
+    timeout-minutes: 45
+    # seal: no job-level `container:`. GitHub now runs JS actions on Node 24 (glibc >= 2.28 /
+    # musl >= 1.2), which dies inside the manylinux2014 and musllinux_1_1 images; the job runs
+    # on the host and the build steps run inside the same image via `docker run`
+    # (.github/bin/seal_build_linux_wheel.sh). Images are pinned by digest to their 2023-10-24
+    # builds (the ones that built the published 41.0.5 wheels), except musllinux_1_1, whose
+    # 2023 builds were pruned from ghcr.io (pinned to its current build instead). The retired
+    # self-hosted ARM64 pool is replaced by the native ubuntu-24.04-arm runner.
     strategy:
       fail-fast: false
       matrix:
@@ -62,92 +88,76 @@ jobs:
           - { VERSION: "pp39-pypy39_pp73" }
           - { VERSION: "pp310-pypy310_pp73" }
         MANYLINUX:
-          - { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014:x86_64", RUNNER: "ubuntu-latest" }
-          - { NAME: "manylinux_2_28_x86_64", CONTAINER: "cryptography-manylinux_2_28:x86_64", RUNNER: "ubuntu-latest"}
-          - { NAME: "musllinux_1_1_x86_64", CONTAINER: "cryptography-musllinux_1_1:x86_64", RUNNER: "ubuntu-latest"}
+          - { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014@sha256:11adc79d88dae0b4ab5ee0e3d253b2180628fd8f3b8dfa871e341b383a757f30", RUNNER: "ubuntu-24.04" }
+          - { NAME: "manylinux_2_28_x86_64", CONTAINER: "cryptography-manylinux_2_28@sha256:8005d7cefe02540be2d37c6aa5effb6b309543e3ff4f89fa6a6f8b07016aa4a5", RUNNER: "ubuntu-24.04"}
+          - { NAME: "musllinux_1_1_x86_64", CONTAINER: "cryptography-musllinux_1_1@sha256:0ce2920e45dee87af4511de40082e0590da51ce1abf9c76687e72721f0ab7aa3", RUNNER: "ubuntu-24.04"}
 
-          - { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64", RUNNER: [self-hosted, Linux, ARM64] }
-          - { NAME: "manylinux_2_28_aarch64", CONTAINER: "cryptography-manylinux_2_28:aarch64", RUNNER: [self-hosted, Linux, ARM64]}
-          - { NAME: "musllinux_1_1_aarch64", CONTAINER: "cryptography-musllinux_1_1:aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+          - { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64@sha256:bc29495bd69d65f0301d4cad5c7818e1f23f8c9a7894a1f19e09aaa329840ed8", RUNNER: "ubuntu-24.04-arm" }
+          - { NAME: "manylinux_2_28_aarch64", CONTAINER: "cryptography-manylinux_2_28@sha256:fe0aefc52c71284b7d212279eca47447f9c479d284794e44fd74f3e8121bf9e5", RUNNER: "ubuntu-24.04-arm"}
+          - { NAME: "musllinux_1_1_aarch64", CONTAINER: "cryptography-musllinux_1_1@sha256:53a6def17d178a7cf24063709fd8b7898867252736a60572c7c4c1d35dc6170d", RUNNER: "ubuntu-24.04-arm"}
         exclude:
           # There are no readily available musllinux PyPy distributions
           - PYTHON: { VERSION: "pp38-pypy38_pp73" }
-            MANYLINUX: { NAME: "musllinux_1_1_x86_64", CONTAINER: "cryptography-musllinux_1_1:x86_64", RUNNER: "ubuntu-latest"}
+            MANYLINUX: { NAME: "musllinux_1_1_x86_64", CONTAINER: "cryptography-musllinux_1_1@sha256:0ce2920e45dee87af4511de40082e0590da51ce1abf9c76687e72721f0ab7aa3", RUNNER: "ubuntu-24.04"}
           - PYTHON: { VERSION: "pp39-pypy39_pp73" }
-            MANYLINUX: { NAME: "musllinux_1_1_x86_64", CONTAINER: "cryptography-musllinux_1_1:x86_64", RUNNER: "ubuntu-latest"}
+            MANYLINUX: { NAME: "musllinux_1_1_x86_64", CONTAINER: "cryptography-musllinux_1_1@sha256:0ce2920e45dee87af4511de40082e0590da51ce1abf9c76687e72721f0ab7aa3", RUNNER: "ubuntu-24.04"}
           - PYTHON: { VERSION: "pp310-pypy310_pp73" }
-            MANYLINUX: { NAME: "musllinux_1_1_x86_64", CONTAINER: "cryptography-musllinux_1_1:x86_64", RUNNER: "ubuntu-latest"}
+            MANYLINUX: { NAME: "musllinux_1_1_x86_64", CONTAINER: "cryptography-musllinux_1_1@sha256:0ce2920e45dee87af4511de40082e0590da51ce1abf9c76687e72721f0ab7aa3", RUNNER: "ubuntu-24.04"}
           - PYTHON: { VERSION: "pp38-pypy38_pp73" }
-            MANYLINUX: { NAME: "musllinux_1_1_aarch64", CONTAINER: "cryptography-musllinux_1_1:aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+            MANYLINUX: { NAME: "musllinux_1_1_aarch64", CONTAINER: "cryptography-musllinux_1_1@sha256:53a6def17d178a7cf24063709fd8b7898867252736a60572c7c4c1d35dc6170d", RUNNER: "ubuntu-24.04-arm"}
           - PYTHON: { VERSION: "pp39-pypy39_pp73" }
-            MANYLINUX: { NAME: "musllinux_1_1_aarch64", CONTAINER: "cryptography-musllinux_1_1:aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+            MANYLINUX: { NAME: "musllinux_1_1_aarch64", CONTAINER: "cryptography-musllinux_1_1@sha256:53a6def17d178a7cf24063709fd8b7898867252736a60572c7c4c1d35dc6170d", RUNNER: "ubuntu-24.04-arm"}
           - PYTHON: { VERSION: "pp310-pypy310_pp73" }
-            MANYLINUX: { NAME: "musllinux_1_1_aarch64", CONTAINER: "cryptography-musllinux_1_1:aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+            MANYLINUX: { NAME: "musllinux_1_1_aarch64", CONTAINER: "cryptography-musllinux_1_1@sha256:53a6def17d178a7cf24063709fd8b7898867252736a60572c7c4c1d35dc6170d", RUNNER: "ubuntu-24.04-arm"}
           # We also don't build pypy wheels for anything except the latest manylinux
           - PYTHON: { VERSION: "pp38-pypy38_pp73" }
-            MANYLINUX: { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014:x86_64", RUNNER: "ubuntu-latest"}
+            MANYLINUX: { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014@sha256:11adc79d88dae0b4ab5ee0e3d253b2180628fd8f3b8dfa871e341b383a757f30", RUNNER: "ubuntu-24.04" }
           - PYTHON: { VERSION: "pp39-pypy39_pp73" }
-            MANYLINUX: { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014:x86_64", RUNNER: "ubuntu-latest"}
+            MANYLINUX: { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014@sha256:11adc79d88dae0b4ab5ee0e3d253b2180628fd8f3b8dfa871e341b383a757f30", RUNNER: "ubuntu-24.04" }
           - PYTHON: { VERSION: "pp310-pypy310_pp73" }
-            MANYLINUX: { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014:x86_64", RUNNER: "ubuntu-latest"}
+            MANYLINUX: { NAME: "manylinux2014_x86_64", CONTAINER: "cryptography-manylinux2014@sha256:11adc79d88dae0b4ab5ee0e3d253b2180628fd8f3b8dfa871e341b383a757f30", RUNNER: "ubuntu-24.04" }
           - PYTHON: { VERSION: "pp38-pypy38_pp73" }
-            MANYLINUX: { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+            MANYLINUX: { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64@sha256:bc29495bd69d65f0301d4cad5c7818e1f23f8c9a7894a1f19e09aaa329840ed8", RUNNER: "ubuntu-24.04-arm" }
           - PYTHON: { VERSION: "pp39-pypy39_pp73" }
-            MANYLINUX: { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+            MANYLINUX: { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64@sha256:bc29495bd69d65f0301d4cad5c7818e1f23f8c9a7894a1f19e09aaa329840ed8", RUNNER: "ubuntu-24.04-arm" }
           - PYTHON: { VERSION: "pp310-pypy310_pp73" }
-            MANYLINUX: { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64", RUNNER: [self-hosted, Linux, ARM64]}
+            MANYLINUX: { NAME: "manylinux2014_aarch64", CONTAINER: "cryptography-manylinux2014_aarch64@sha256:bc29495bd69d65f0301d4cad5c7818e1f23f8c9a7894a1f19e09aaa329840ed8", RUNNER: "ubuntu-24.04-arm" }
     name: "${{ matrix.PYTHON.VERSION }} for ${{ matrix.MANYLINUX.NAME }}"
     steps:
-      - name: Ridiculous alpine workaround for actions support on arm64
-        run: |
-          # This modifies /etc/os-release so the JS actions
-          # from GH can't detect that it's on alpine:aarch64. It will
-          # then use a glibc nodejs, which works fine when gcompat
-          # is installed in the container (which it is)
-          sed -i "s:ID=alpine:ID=NotpineForGHA:" /etc/os-release
-        if: matrix.MANYLINUX.NAME == 'musllinux_1_1_aarch64'
-
-      - uses: actions/download-artifact@v3.0.2
+      - name: Get the seal build script from the repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.version || github.ref }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/bin
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4  # seal: v3 is auto-failed by GitHub (deprecated)
         with:
           name: cryptography-sdist
-
-      - run: /opt/python/${{ matrix.PYTHON.VERSION }}/bin/python -m venv .venv
-      - name: Install Python dependencies
-        run: .venv/bin/pip install -U pip wheel cffi setuptools-rust
-      - run: mkdir tmpwheelhouse
-      - name: Build the wheel
+      - uses: actions/download-artifact@v4
+        with:
+          name: openssl-src
+      - name: Build, repair and check the wheel inside ghcr.io/pyca/${{ matrix.MANYLINUX.CONTAINER }}
         run: |
-          if [ -n "${{ matrix.PYTHON.ABI_VERSION }}" ]; then
-              PY_LIMITED_API="--config-settings=--build-option=--py-limited-api=${{ matrix.PYTHON.ABI_VERSION }} --no-build-isolation"
-          fi
-          OPENSSL_DIR="/opt/pyca/cryptography/openssl" \
-              OPENSSL_STATIC=1 \
-              .venv/bin/python -m pip wheel -v $PY_LIMITED_API cryptograph*.tar.gz -w dist/ && mv dist/cryptography*.whl tmpwheelhouse
-        env:
-          RUSTUP_HOME: /root/.rustup
-      - run: auditwheel repair --plat ${{ matrix.MANYLINUX.NAME }} tmpwheelhouse/cryptograph*.whl -w wheelhouse/
-      - run: unzip wheelhouse/*.whl -d execstack.check
-      - run: |
-          results=$(readelf -lW execstack.check/cryptography/hazmat/bindings/*.so)
-          count=$(echo "$results" | grep -c 'GNU_STACK.*[R ][W ]E' || true)
-          if [ "$count" -ne 0 ]; then
-            exit 1
-          else
-            exit 0
-          fi
-      - run: .venv/bin/pip install cryptography --no-index -f wheelhouse/
-      - run: |
-          .venv/bin/python -c "from cryptography.hazmat.backends.openssl.backend import backend;print('Loaded: ' + backend.openssl_version_text());print('Linked Against: ' + backend._ffi.string(backend._lib.OPENSSL_VERSION_TEXT).decode('ascii'))"
-      - run: mkdir cryptography-wheelhouse
-      - run: mv wheelhouse/cryptography*.whl cryptography-wheelhouse/
-      - uses: actions/upload-artifact@v3.1.2
+          docker run --rm -v "$PWD":/io -w /io \
+              -e PYVER="${{ matrix.PYTHON.VERSION }}" \
+              -e ABI_VERSION="${{ matrix.PYTHON.ABI_VERSION }}" \
+              -e PLAT="${{ matrix.MANYLINUX.NAME }}" \
+              -e PIP_INDEX_URL \
+              ghcr.io/pyca/${{ matrix.MANYLINUX.CONTAINER }} \
+              bash /io/.github/bin/seal_build_linux_wheel.sh
+      - uses: actions/upload-artifact@v4
         with:
           name: "cryptography-${{ github.event.inputs.version }}-${{ matrix.MANYLINUX.NAME }}-${{ matrix.PYTHON.VERSION }}"
           path: cryptography-wheelhouse/
+          if-no-files-found: error
 
   macos:
     needs: [sdist]
-    runs-on: macos-12
+    # seal: macos-12 (x86_64) is retired; macos-15-intel is the native x86_64 runner
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -191,7 +201,12 @@ jobs:
             ARCHFLAGS: '-arch x86_64'
     name: "${{ matrix.PYTHON.VERSION }} ABI ${{ matrix.PYTHON.ABI_VERSION }} macOS ${{ matrix.PYTHON.ARCHFLAGS }}"
     steps:
-      - uses: actions/download-artifact@v3.0.2
+      # seal: checked out for the seal-openssl-macos action below
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.version || github.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4  # seal: v3 is auto-failed by GitHub (deprecated)
         with:
           name: cryptography-sdist
 
@@ -203,22 +218,18 @@ jobs:
           PYTHON_DOWNLOAD_URL: ${{ matrix.PYTHON.DOWNLOAD_URL }}
         if: contains(matrix.PYTHON.VERSION, 'pypy') == false
       - name: Setup pypy
-        uses: actions/setup-python@v4.6.1
+        uses: actions/setup-python@v5  # seal: v4.6.1 runs on the retired node16
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
         if: contains(matrix.PYTHON.VERSION, 'pypy')
-      - uses: dawidd6/action-download-artifact@246dbf436b23d7c49e21a7ab8204ca9ecd1fe615
-        with:
-          repo: pyca/infra
-          workflow: build-macos-openssl.yml
-          branch: main
-          workflow_conclusion: success
-          name: openssl-macos-universal2
-          path: "../openssl-macos-universal2/"
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+      # seal: pyca/infra build-macos-openssl.yml OpenSSL 3.1.4 artifacts expired (now 4.x); rebuilt
+      # the same way into ../openssl-macos-universal2/
+      - uses: ./.github/actions/seal-openssl-macos
       - uses: dtolnay/rust-toolchain@52e69531e6f69a396bc9d1226284493a5db969ff
         with:
-          toolchain: stable
+          # seal: `stable` was 1.73.0 on the 41.0.5 release day (the published wheels embed rustc
+          # 1.73.0, cc66ad46); the floating channel has moved on 3 years.
+          toolchain: 1.73.0
           # Add the arm64 target in addition to the native arch (x86_64)
           target: aarch64-apple-darwin
 
@@ -249,14 +260,16 @@ jobs:
       - run: mv wheelhouse/cryptography*.whl cryptography-wheelhouse/
       - run: |
           echo "CRYPTOGRAPHY_WHEEL_NAME=$(basename $(ls cryptography-wheelhouse/cryptography*.whl))" >> $GITHUB_ENV
-      - uses: actions/upload-artifact@v3.1.2
+      - uses: actions/upload-artifact@v4  # seal: v3 is auto-failed by GitHub (deprecated)
         with:
           name: "${{ env.CRYPTOGRAPHY_WHEEL_NAME }}"
           path: cryptography-wheelhouse/
+          if-no-files-found: error
 
   windows:
     needs: [sdist]
     runs-on: windows-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -278,29 +291,52 @@ jobs:
             PYTHON: {VERSION: "pypy-3.10"}
     name: "${{ matrix.PYTHON.VERSION }} ${{ matrix.WINDOWS.WINDOWS }} ${{ matrix.PYTHON.ABI_VERSION }}"
     steps:
-      - uses: actions/download-artifact@v3.0.2
+      # seal: checked out for the seal-openssl-windows action below
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.version || github.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4  # seal: v3 is auto-failed by GitHub (deprecated)
         with:
           name: cryptography-sdist
 
       - name: Setup python
-        uses: actions/setup-python@v4.6.1
+        uses: actions/setup-python@v5  # seal: v4.6.1 runs on the retired node16
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
           architecture: ${{ matrix.WINDOWS.ARCH }}
+        if: contains(matrix.PYTHON.VERSION, 'pypy') == false
+      - name: Setup 64-bit pypy (seal)
+        # seal: actions/setup-python now installs a 32-bit PyPy on Windows even with
+        # `architecture: x64`, which cannot link the 64-bit OpenSSL/Rust; take the official win64
+        # build of the PyPy release current on the 41.0.5 release day instead.
+        run: |
+          $ErrorActionPreference = "Stop"
+          switch ("${{ matrix.PYTHON.VERSION }}") {
+            "pypy-3.8"  { $dir = "pypy3.8-v7.3.11-win64" }
+            "pypy-3.9"  { $dir = "pypy3.9-v7.3.13-win64" }
+            "pypy-3.10" { $dir = "pypy3.10-v7.3.13-win64" }
+          }
+          Invoke-WebRequest -Uri "https://downloads.python.org/pypy/$dir.zip" -OutFile pypy.zip
+          Expand-Archive -Path pypy.zip -DestinationPath C:\pypy
+          Copy-Item "C:\pypy\$dir\pypy.exe" "C:\pypy\$dir\python.exe"
+          Add-Content -Path $env:GITHUB_PATH -Value "C:\pypy\$dir"
+          # The portable PyPy build ships without pip.
+          & "C:\pypy\$dir\python.exe" -m ensurepip --upgrade
+        if: contains(matrix.PYTHON.VERSION, 'pypy')
       - uses: dtolnay/rust-toolchain@52e69531e6f69a396bc9d1226284493a5db969ff
         with:
-          toolchain: stable
+          # seal: `stable` was 1.73.0 on the 41.0.5 release day (the published .pyd files embed
+          # rustc 1.73.0, cc66ad46); a newer std links bcryptprimitives.dll and changes the
+          # .pyd's DLL import set.
+          toolchain: 1.73.0
           target: ${{ matrix.WINDOWS.RUST_TRIPLE }}
 
-      - uses: dawidd6/action-download-artifact@246dbf436b23d7c49e21a7ab8204ca9ecd1fe615
+      # seal: pyca/infra build-windows-openssl.yml OpenSSL 3.1.4 artifacts expired (now 4.x); rebuilt
+      # the same way into C:/openssl-<name>/
+      - uses: ./.github/actions/seal-openssl-windows
         with:
-          repo: pyca/infra
-          workflow: build-windows-openssl.yml
-          branch: main
-          workflow_conclusion: success
-          name: "openssl-${{ matrix.WINDOWS.WINDOWS }}"
-          path: "C:/openssl-${{ matrix.WINDOWS.WINDOWS }}/"
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          openssl-name: ${{ matrix.WINDOWS.WINDOWS }}
       - name: Configure OpenSSL
         run: |
             echo "OPENSSL_DIR=C:/openssl-${{ matrix.WINDOWS.WINDOWS }}" >> $GITHUB_ENV
@@ -315,16 +351,21 @@ jobs:
               PY_LIMITED_API="--config-settings=--build-option=--py-limited-api=${{ matrix.PYTHON.ABI_VERSION }} --no-build-isolation"
           fi
 
+          # seal: Git-bash's coreutils `link` shadows MSVC's link.exe once the MSVC environment is on PATH.
+          rm -f /usr/bin/link /usr/bin/link.exe
           python -m pip wheel -v cryptography*.tar.gz $PY_LIMITED_API -w dist/ && mv dist/cryptography*.whl wheelhouse/
         shell: bash
-      - run: pip install -f wheelhouse --no-index cryptography
+      # seal: `python -m pip` (was bare `pip`): the portable PyPy's pip is not on PATH, so bare
+      # `pip` would install into the runner's default CPython instead of the interpreter under test.
+      - run: python -m pip install -f wheelhouse --no-index cryptography
       - name: Print the OpenSSL we built and linked against
         run: |
             python -c "from cryptography.hazmat.backends.openssl.backend import backend;print('Loaded: ' + backend.openssl_version_text());print('Linked Against: ' + backend._ffi.string(backend._lib.OPENSSL_VERSION_TEXT).decode('ascii'))"
 
       - run: mkdir cryptography-wheelhouse
       - run: move wheelhouse\cryptography*.whl cryptography-wheelhouse\
-      - uses: actions/upload-artifact@v3.1.2
+      - uses: actions/upload-artifact@v4  # seal: v3 is auto-failed by GitHub (deprecated)
         with:
           name: "cryptography-${{ github.event.inputs.version }}-${{ matrix.WINDOWS.WINDOWS }}-${{ matrix.PYTHON.VERSION }}-${{ matrix.PYTHON.ABI_VERSION}}"
           path: cryptography-wheelhouse\
+          if-no-files-found: error

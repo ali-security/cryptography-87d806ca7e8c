@@ -11,9 +11,7 @@ on:
         required: true
         type: choice
         options: ["testpypi", "pypi"]
-  workflow_run:
-    workflows: ["Wheel Builder"]
-    types: [completed]
+  # seal: workflow_run trigger removed so a fork Wheel Builder run never starts a publish run
 
 jobs:
   publish:

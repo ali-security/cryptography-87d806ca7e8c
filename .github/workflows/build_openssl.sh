@@ -20,7 +20,7 @@ if [[ "${TYPE}" == "openssl" ]]; then
     pushd openssl
     git checkout "${VERSION}"
   else
-    curl -O "https://www.openssl.org/source/openssl-${VERSION}.tar.gz"
+    curl -LO "https://www.openssl.org/source/openssl-${VERSION}.tar.gz"  # seal: openssl.org/source now 301-redirects to the GitHub release asset; -L follows it
     tar zxf "openssl-${VERSION}.tar.gz"
     pushd "openssl-${VERSION}"
   fi
@@ -74,7 +74,9 @@ elif [[ "${TYPE}" == "boringssl" ]]; then
   git checkout "${VERSION}"
   mkdir build
   pushd build
-  cmake .. -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INSTALL_PREFIX="${OSSL_PATH}"
+  # seal: -Wno-error=ignored-attributes: the May 2023 BoringSSL test sources (bio_test.cc) trip
+  # GCC 13's -Wignored-attributes on the ubuntu-24.04 runner, which BoringSSL's -Werror makes fatal
+  cmake .. -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_INSTALL_PREFIX="${OSSL_PATH}" -DCMAKE_CXX_FLAGS="-Wno-error=ignored-attributes"
   make -j"$(nproc)"
   make install
   # delete binaries we don't need

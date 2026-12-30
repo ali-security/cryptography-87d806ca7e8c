@@ -9,4 +9,6 @@ runs:
       with:
         repository: "google/wycheproof"
         path: "wycheproof"
-        ref: "master"
+        # seal: was ref "master"; wycheproof's default branch is now main and its layout moved on.
+        # Pin the last commit before the 41.0.5 release (2023-10-24).
+        ref: "59fb8d782c4a14555fc4ba1914de1fae67ac4977"

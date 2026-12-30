@@ -13,9 +13,11 @@ runs:
         fi
       id: coverage-uuid
       shell: bash
-    - uses: actions/upload-artifact@v3.1.2
+    # seal: upload-artifact v3 is auto-failed by GitHub (deprecated); v4 needs a unique
+    # artifact name per job.
+    - uses: actions/upload-artifact@v4
       with:
-        name: coverage-data
+        name: coverage-data-${{ steps.coverage-uuid.outputs.COVERAGE_UUID }}
         path: |
           .coverage.*
           *.lcov

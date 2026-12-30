@@ -1,0 +1,83 @@
+name: Build OpenSSL for Windows (seal)
+description: >-
+  seal: the pyca/infra build-windows-openssl.yml artifacts that 41.0.5's
+  wheel-builder.yml and ci.yml downloaded (OpenSSL 3.1.4, Oct 2023) have
+  expired, and the current ones ship OpenSSL 4.x which 41.0.5's openssl-sys
+  0.9.88 refuses. Rebuild them the way pyca/infra@ee376883 (the infra commit
+  current when 41.0.5 was released) did: same openssl-version.sh (version,
+  sha256, $OPENSSL_BUILD_FLAGS_WINDOWS), NASM, the same Configure targets
+  (VC-WIN32 / VC-WIN64A) and the same staging of libcrypto.lib, libssl.lib and
+  include/ into C:/openssl-<name>/, where the download step used to put them.
+  Runner-drift changes only: the MSVC environment comes from
+  ilammy/msvc-dev-cmd instead of the hardcoded VS2022 Enterprise path, the
+  tarball is extracted with tar instead of WinRAR, and only the libraries are
+  built (`nmake build_libs`; the openssl.exe app and test programs are never
+  shipped, and the runner's newer MSVC rejects a `#warning` in them). The
+  OpenSSL CVE backports vendored in seal-openssl/ (none on the unpatched base)
+  are applied to the extracted tree before Configure.
+inputs:
+  openssl-name:
+    description: 'win32 or win64'
+    required: true
+
+runs:
+  using: "composite"
+
+  steps:
+    - name: Load OpenSSL cache
+      id: cache
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3  # seal: older actions/cache releases are auto-failed by GitHub (retired cache service API)
+      with:
+        path: C:/openssl-${{ inputs.openssl-name }}
+        key: seal-openssl-windows-${{ inputs.openssl-name }}-ee376883-${{ hashFiles('.github/actions/seal-openssl-windows/action.yml', '.github/bin/seal_apply_openssl_patches.sh', 'seal-openssl/**') }}-0
+    - run: choco install -y nasm
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+    - uses: ilammy/msvc-dev-cmd@v1
+      if: steps.cache.outputs.cache-hit != 'true'
+      with:
+        arch: ${{ inputs.openssl-name == 'win32' && 'x86' || 'amd64' }}
+    - name: Download and patch the OpenSSL source
+      if: steps.cache.outputs.cache-hit != 'true'
+      run: |
+        set -ex
+        curl -fsSL --retry 5 --retry-delay 5 -o "$RUNNER_TEMP/openssl-version.sh" https://raw.githubusercontent.com/pyca/infra/ee376883d84680fde6ac4e34c8912be206ce59e8/cryptography-linux/openssl-version.sh
+        source "$RUNNER_TEMP/openssl-version.sh"
+        echo "OPENSSL_BUILD_FLAGS_WINDOWS=$OPENSSL_BUILD_FLAGS_WINDOWS" >> $GITHUB_ENV
+        mkdir -p "$RUNNER_TEMP/openssl-build"
+        cd "$RUNNER_TEMP/openssl-build"
+        curl -fsSL --retry 5 --retry-delay 5 -o openssl-latest.tar.gz "https://github.com/openssl/openssl/releases/download/${OPENSSL_VERSION}/${OPENSSL_VERSION}.tar.gz"
+        echo "$OPENSSL_SHA256 *openssl-latest.tar.gz" | sha256sum -c -
+        tar -xzf openssl-latest.tar.gz
+        cd "$OPENSSL_VERSION"
+        bash "$GITHUB_WORKSPACE/.github/bin/seal_apply_openssl_patches.sh" "$GITHUB_WORKSPACE/seal-openssl"
+      shell: bash
+    - name: Build OpenSSL (pyca/infra windows/openssl/build_openssl_${{ inputs.openssl-name }}.bat)
+      if: steps.cache.outputs.cache-hit != 'true'
+      working-directory: ${{ runner.temp }}/openssl-build
+      run: |
+        @echo on
+        SET PATH=%PATH%;C:\Program Files\NASM
+        cd openssl-*
+        if "${{ inputs.openssl-name }}" == "win32" (
+            perl Configure %OPENSSL_BUILD_FLAGS_WINDOWS% VC-WIN32
+        ) else (
+            perl Configure %OPENSSL_BUILD_FLAGS_WINDOWS% VC-WIN64A
+        )
+        if %errorlevel% neq 0 exit /b %errorlevel%
+        nmake build_libs
+        if %errorlevel% neq 0 exit /b %errorlevel%
+        mkdir C:\openssl-${{ inputs.openssl-name }}
+        mkdir C:\openssl-${{ inputs.openssl-name }}\lib
+        move libcrypto.lib C:\openssl-${{ inputs.openssl-name }}\lib\
+        move libssl.lib C:\openssl-${{ inputs.openssl-name }}\lib\
+        REM seal: pyca's `move include` cannot move a directory across drives (D: -> C:)
+        xcopy /E /I /Q include C:\openssl-${{ inputs.openssl-name }}\include
+        if %errorlevel% neq 0 exit /b %errorlevel%
+      shell: cmd
+    - run: |
+        ls -R "C:/openssl-${OPENSSL_NAME}" | head -20
+        grep -E 'define +OPENSSL_VERSION_STR +"3\.1\.4"' "C:/openssl-${OPENSSL_NAME}/include/openssl/opensslv.h"
+      env:
+        OPENSSL_NAME: ${{ inputs.openssl-name }}
+      shell: bash
